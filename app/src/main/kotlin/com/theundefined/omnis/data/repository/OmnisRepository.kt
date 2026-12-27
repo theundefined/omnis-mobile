@@ -1,5 +1,6 @@
 package com.theundefined.omnis.data.repository
 
+import com.theundefined.omnis.BuildConfig
 import com.theundefined.omnis.data.local.AccountManager
 import com.theundefined.omnis.data.model.*
 import com.theundefined.omnis.data.remote.OmnisApi
@@ -71,7 +72,13 @@ class OmnisRepository(private val accountManager: AccountManager) {
         baseUrl: String,
         timeoutSeconds: Long = DEFAULT_TIMEOUT_SECONDS
     ): OmnisApi {
-        val logging = HttpLoggingInterceptor().apply { level = HttpLoggingInterceptor.Level.BODY }
+        // Bez nagłówków i treści w żadnym wariancie: niosą hasło, token i dane czytelnika.
+        val logging =
+            HttpLoggingInterceptor().apply {
+                level =
+                    if (BuildConfig.DEBUG) HttpLoggingInterceptor.Level.BASIC
+                    else HttpLoggingInterceptor.Level.NONE
+            }
 
         val cookieJar =
             object : CookieJar {

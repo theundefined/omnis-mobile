@@ -185,6 +185,32 @@ class OmnisRepositoryTest {
         )
     }
 
+    // --- Logi ---
+
+    @Test
+    fun `password and token never reach the log`() = runBlocking {
+        answer("loans", loans("1" to "20261001"))
+        val logged = CopyOnWriteArrayList<String>()
+        val handler =
+            object : Handler() {
+                override fun publish(record: LogRecord) {
+                    logged += record.message
+                }
+
+                override fun flush() = Unit
+
+                override fun close() = Unit
+            }
+        val logger = Logger.getLogger("okhttp3.OkHttpClient")
+        logger.addHandler(handler)
+        try {
+            repository.getLoansForAccount(account).getOrThrow()
+        } finally {
+            logger.removeHandler(handler)
+        }
+        assertEquals(emptyList<String>(), logged.filter { PASSWORD in it || TOKEN in it })
+    }
+
     private companion object {
         const val PASSWORD = "zmyslone-haslo"
         const val TOKEN = "naglowek.tresc.podpis"
