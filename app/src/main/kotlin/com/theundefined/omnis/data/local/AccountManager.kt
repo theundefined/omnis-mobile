@@ -12,6 +12,9 @@ import com.theundefined.omnis.guard.validated
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
+/** Nazwa pliku jest też w regułach kopii zapasowej (res/xml) — zmieniać razem. */
+internal const val ACCOUNTS_PREFS_NAME = "omnis_accounts"
+
 /**
  * Zaszyfrowany zapis lokalny. Konstruktor z [SharedPreferences] jest dla testów jednostkowych (na
  * JVM nie ma Keystore); aplikacja używa wyłącznie wariantu z [Context].
@@ -301,7 +304,7 @@ class AccountManager internal constructor(private val sharedPreferences: SharedP
         fun encryptedPreferences(context: Context): SharedPreferences =
             EncryptedSharedPreferences.create(
                 context,
-                "omnis_accounts",
+                ACCOUNTS_PREFS_NAME,
                 MasterKey.Builder(context).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build(),
                 EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
                 EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
