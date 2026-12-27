@@ -3,6 +3,7 @@ package com.theundefined.omnis.data.repository
 import com.theundefined.omnis.data.local.AccountManager
 import com.theundefined.omnis.data.model.*
 import com.theundefined.omnis.data.remote.OmnisApi
+import com.theundefined.omnis.data.remote.SendOnceInterceptor
 import com.theundefined.omnis.guard.BranchStatus
 import com.theundefined.omnis.guard.GuardSettings
 import com.theundefined.omnis.guard.GuardState
@@ -85,6 +86,7 @@ class OmnisRepository(private val accountManager: AccountManager) {
 
         val okHttpClient =
             OkHttpClient.Builder()
+                .addInterceptor(SendOnceInterceptor)
                 .addInterceptor(logging)
                 .cookieJar(cookieJar)
                 .followRedirects(false)
@@ -730,7 +732,15 @@ class OmnisRepository(private val accountManager: AccountManager) {
                         if (e is CancellationException) throw e
                     }
                 }
-                val after = fetchAllLoans(api, token, account).getOrNull()
+                // Także wyjątek (np. timeout) to tylko „nie wiadomo": błąd całego przebiegu kazałby
+                // strażnikowi zalogować się i wysłać przedłużenia jeszcze raz.
+                val after =
+                    try {
+                        fetchAllLoans(api, token, account).getOrNull()
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                        null
+                    }
                 refetched = after != null
                 if (after != null) loans = after
             }

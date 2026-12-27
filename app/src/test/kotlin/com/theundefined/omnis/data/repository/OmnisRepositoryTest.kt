@@ -134,6 +134,57 @@ class OmnisRepositoryTest {
         assertNull(result.getOrThrow())
     }
 
+    // --- Przedłużenie wysłane, ale brak ponownego odczytu ---
+
+    @Test
+    fun `lost re-read after renewals keeps the result of the run`() = runBlocking {
+        answer(
+            "loans",
+            loans("1" to "20261001"),
+            MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
+        )
+        answer("renew_loans", json("""{"status":"ok"}"""))
+        val fetch = repository.guardCheck(account, withExtras = false) { it }.getOrThrow()
+        assertFalse(fetch.refetched)
+        assertEquals(listOf("1"), fetch.renewAttempted.map { it.id })
+    }
+
+    // --- Żądania zmieniające stan wysyłane najwyżej raz ---
+
+    @Test
+    fun `renewal is not sent again after a lost connection`() = runBlocking {
+        answer("loans", loans("1" to "20261001"))
+        answer(
+            "renew_loans",
+            MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST),
+            json("""{"status":"ok"}""")
+        )
+        repository.guardCheck(account, withExtras = false) { it }
+        assertEquals(1, count("renew_loans"))
+    }
+
+    @Test
+    fun `hold is not sent again after a lost connection`() = runBlocking {
+        answer(
+            "AlmaItemRequest",
+            MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST),
+            json("""{"status":"ok"}""")
+        )
+        placeHold()
+        assertEquals(1, count("AlmaItemRequest"))
+    }
+
+    private suspend fun placeHold(): Result<Unit> {
+        val session = repository.openHoldSession(account).getOrThrow()
+        val item = HoldableItem("991", "231", HOLD_PATH, "Na półce", null, "Filia 1", null)
+        val pickup = PickupLocation("42", "LIBRARY", "Filia 1")
+        return repository.placeHold(
+            session,
+            HoldRequestOptions(item, "hold", "BOOK", listOf(pickup)),
+            pickup
+        )
+    }
+
     private companion object {
         const val PASSWORD = "zmyslone-haslo"
         const val TOKEN = "naglowek.tresc.podpis"
