@@ -8,10 +8,19 @@ import com.theundefined.omnis.data.model.HoldableItem
 import com.theundefined.omnis.data.model.Loan
 import com.theundefined.omnis.data.model.PickupLocation
 import com.theundefined.omnis.data.model.Tenant
+import com.theundefined.omnis.guard.ActionPlan
+import com.theundefined.omnis.guard.actionOutcome
+import com.theundefined.omnis.guard.attemptKeys
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.logging.Handler
 import java.util.logging.LogRecord
 import java.util.logging.Logger
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -37,6 +46,9 @@ class OmnisRepositoryTest {
     private val responses = mutableMapOf<String, ArrayDeque<MockResponse>>()
     private val requests = CopyOnWriteArrayList<String>()
 
+    /** Wstrzymuje pierwszą odpowiedź pod danym adresem, aż test otworzy bramkę. */
+    private val gates = ConcurrentHashMap<String, CountDownLatch>()
+
     private lateinit var account: Account
 
     @Before
@@ -47,7 +59,9 @@ class OmnisRepositoryTest {
                     val name = request.requestUrl!!.pathSegments.last()
                     requests += name
                     val queue = responses[name] ?: return MockResponse().setResponseCode(404)
-                    return if (queue.size > 1) queue.removeFirst() else queue.first()
+                    val response = if (queue.size > 1) queue.removeFirst() else queue.first()
+                    gates.remove(name)?.await(10, TimeUnit.SECONDS)
+                    return response
                 }
             }
         server.start()
@@ -133,6 +147,18 @@ class OmnisRepositoryTest {
         val result = repository.cancelHold(account, "R1")
         assertTrue(result.isSuccess)
         assertNull(result.getOrThrow())
+    }
+
+    @Test
+    fun `cancellation without an answer is judged by the holds list`() = runBlocking {
+        val lost = MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)
+        answer("cancel_requests", lost)
+        answer("requests", hold("R1"))
+        assertEquals(listOf("R1"), repository.cancelHold(account, "R1").getOrThrow()?.map { it.id })
+
+        answer("requests", MockResponse().setResponseCode(502))
+        val error = repository.cancelHold(account, "R1").exceptionOrNull()
+        assertTrue(error is HoldOutcomeUnknownException)
     }
 
     // --- Przedłużenie wysłane, ale brak ponownego odczytu ---
@@ -290,6 +316,89 @@ class OmnisRepositoryTest {
         val results = repository.renewLoans(account, picked)
         assertTrue(results.all { it.second.exceptionOrNull() is LoginRejectedException })
         assertEquals(1, count("suprimaLogin"))
+    }
+
+    @Test
+    fun `renewal without an answer and with the old date is unconfirmed`() = runBlocking {
+        val noAnswer =
+            listOf(
+                MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST),
+                MockResponse().setResponseCode(503)
+            )
+        noAnswer.forEach {
+            answer("loans", loans("1" to "20261001"))
+            answer("renew_loans", it)
+            val result = repository.renewLoans(account, current("1" to "20261001")).single().second
+            assertTrue(result.exceptionOrNull() is RenewUnconfirmedException)
+        }
+    }
+
+    @Test
+    fun `only a refusal by the library uses up the attempt`() = runBlocking {
+        suspend fun keysAfter(response: MockResponse): Set<String> {
+            answer("loans", loans("1" to "20261001"))
+            answer("renew_loans", response)
+            val fetch = repository.guardCheck(account, withExtras = false) { it }.getOrThrow()
+            val plan = ActionPlan(fetch.renewAttempted, emptyList(), emptyList(), emptyList())
+            val outcome = actionOutcome(plan, fetch.loans, fetch.renewUnanswered)
+            return attemptKeys(fetch.renewAttempted, outcome)
+        }
+        val key = setOf("renew|acc|1|20261001")
+        assertEquals(key, keysAfter(json("""{"status":"failed","reply-text":"Limit"}""")))
+        assertEquals(key, keysAfter(MockResponse().setResponseCode(400)))
+        val lost = MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)
+        assertEquals(emptySet<String>(), keysAfter(lost))
+    }
+
+    @Test
+    fun `refresh started before a renewal does not bring the old date back`() = runBlocking {
+        answer(
+            "loans",
+            loans("1" to "20261001"),
+            loans("1" to "20261001"),
+            loans("1" to "20261031")
+        )
+        answer("renew_loans", json("""{"status":"ok"}"""))
+        val sync = LoansSync(repository)
+        val slow = account.copy(timeoutSeconds = 30)
+        val gate = CountDownLatch(1)
+        gates["loans"] = gate
+        val refresh = async { sync.refresh(slow) }
+        while (count("loans") == 0) delay(5)
+        val renewed = sync.renew(current("1" to "20261001")) { account }
+        assertTrue(renewed.single().second.isSuccess)
+        assertTrue(refresh.isActive)
+        gate.countDown()
+
+        assertFalse(refresh.await().getOrThrow())
+        assertEquals("20261031", accountManager.getCachedLoans(account.id).single().dueDate)
+    }
+
+    @Test
+    fun `second tap during a renewal sends nothing`() = runBlocking {
+        answer(
+            "loans",
+            loans("1" to "20261001"),
+            loans("1" to "20261001"),
+            loans("1" to "20261031")
+        )
+        answer(
+            "renew_loans",
+            json("""{"status":"ok"}""").setHeadersDelay(200, TimeUnit.MILLISECONDS)
+        )
+        val sync = LoansSync(repository)
+        val picked = current("1" to "20261001")
+        val taps = List(2) { async { sync.renew(picked) { account } } }.awaitAll()
+        assertEquals(listOf(1, 0), taps.map { it.size })
+        assertEquals(1, count("renew_loans"))
+        assertFalse(sync.isRenewing)
+    }
+
+    @Test
+    fun `refresh without a renewal saves the list`() = runBlocking {
+        answer("loans", loans("1" to "20261001"))
+        assertTrue(LoansSync(repository).refresh(account).getOrThrow())
+        assertEquals("20261001", accountManager.getCachedLoans(account.id).single().dueDate)
     }
 
     private fun current(vararg dueById: Pair<String, String>) =

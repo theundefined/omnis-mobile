@@ -83,10 +83,15 @@ class RenewActionWorker(context: Context, params: WorkerParameters) :
                     null
                 } ?: continue
             val accountPlan = plan ?: continue
-            val outcome = actionOutcome(accountPlan, if (fetch.refetched) fetch.loans else null)
+            val outcome =
+                actionOutcome(
+                    accountPlan,
+                    if (fetch.refetched) fetch.loans else null,
+                    fetch.renewUnanswered
+                )
             // Jak w dziennym przebiegu: próbę zapamiętujemy tylko, gdy znamy wynik — wtedy
             // przebieg dzienny nie ponowi odmowy.
-            if (fetch.refetched) renewKeys += accountPlan.toRenew.map { GuardKeys.renew(it) }
+            renewKeys += attemptKeys(accountPlan.toRenew, outcome)
             renewed += outcome.renewed.map { (loan, due) -> GuardNotifier.Renewed(loan, due) }
             failed += outcome.failed
             unknown += outcome.unknown

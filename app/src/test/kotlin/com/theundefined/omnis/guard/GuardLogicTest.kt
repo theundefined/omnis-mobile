@@ -312,6 +312,27 @@ class GuardLogicTest {
     }
 
     @Test
+    fun unansweredRequestIsUnknownAndKeepsTheAttempt() {
+        val refused = loan("1", "20261012")
+        val lost = loan("2", "20261012")
+        val lostButMoved = loan("3", "20261012")
+        val sent = listOf(refused, lost, lostButMoved)
+        val outcome =
+            actionOutcome(
+                ActionPlan(sent, emptyList(), emptyList(), emptyList()),
+                listOf(refused, lost, lostButMoved.copy(dueDate = "20261110")),
+                unanswered = setOf("2", "3")
+            )
+        assertEquals(listOf("1"), outcome.failed.map { it.id })
+        assertEquals(listOf("2"), outcome.unknown.map { it.id })
+        assertEquals(listOf("3"), outcome.renewed.map { it.first.id })
+        assertEquals(
+            setOf(GuardKeys.renew(refused), GuardKeys.renew(lostButMoved)),
+            attemptKeys(sent, outcome)
+        )
+    }
+
+    @Test
     fun nothingToDoWhenEverythingAlreadyRenewed() {
         val moved = loan("1", "20261110")
         val plan = planActionRenewals(listOf(RenewTarget("a", "1", "20261012")), listOf(moved))

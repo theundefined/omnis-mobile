@@ -7,7 +7,6 @@ import com.theundefined.omnis.data.local.AccountManager
 import com.theundefined.omnis.data.model.Account
 import com.theundefined.omnis.data.model.Hold
 import com.theundefined.omnis.data.model.Loan
-import com.theundefined.omnis.data.model.parseFlexibleDate
 import com.theundefined.omnis.data.model.searchKey
 import com.theundefined.omnis.data.repository.LoginRejectedException
 import com.theundefined.omnis.data.repository.OmnisRepository
@@ -59,6 +58,7 @@ class DueDateWorker(context: Context, params: WorkerParameters) : CoroutineWorke
         var cacheWritten = false
         val renewed = mutableListOf<GuardNotifier.Renewed>()
         val renewFailed = mutableListOf<Loan>()
+        val renewUnknown = mutableListOf<Loan>()
         val renewKeys = mutableSetOf<String>()
         val readyHolds = mutableListOf<Pair<Hold, String>>()
         val finesUp = mutableListOf<Pair<Account, Double>>()
@@ -94,19 +94,19 @@ class DueDateWorker(context: Context, params: WorkerParameters) : CoroutineWorke
             paused.remove(account.id)
 
             // Wynik auto-przedłużania: liczy się tylko przesunięty termin po ponownym pobraniu.
-            // Bez ponownego pobrania nic nie wiemy — klucze prób nie zapisane, jutro spróbujemy
-            // znowu (przedłużona pozycja wypadnie wtedy z kandydatów przez nowy termin).
-            val judged = if (fetch.refetched) fetch.renewAttempted else emptyList()
-            judged.forEach { before ->
-                renewKeys += GuardKeys.renew(before)
-                val after = renewalSucceeded(before, fetch.loans)
-                val newDue = after?.let { parseFlexibleDate(it.dueDate) }
-                if (after != null && newDue != null) {
-                    renewed += GuardNotifier.Renewed(after, newDue)
-                } else {
-                    renewFailed += before
-                }
-            }
+            // Bez niego albo bez odpowiedzi na żądanie nic nie wiemy — klucze prób nie zapisane,
+            // jutro
+            // spróbujemy znowu (przedłużona pozycja wypadnie wtedy z kandydatów przez nowy termin).
+            val outcome =
+                actionOutcome(
+                    ActionPlan(fetch.renewAttempted, emptyList(), emptyList(), emptyList()),
+                    if (fetch.refetched) fetch.loans else null,
+                    fetch.renewUnanswered
+                )
+            renewKeys += attemptKeys(fetch.renewAttempted, outcome)
+            renewed += outcome.renewed.map { (loan, due) -> GuardNotifier.Renewed(loan, due) }
+            renewFailed += outcome.failed
+            renewUnknown += outcome.unknown
 
             val loans =
                 repository.withCachedCatalogDetails(
@@ -151,18 +151,22 @@ class DueDateWorker(context: Context, params: WorkerParameters) : CoroutineWorke
         val actionTargets =
             renewActionTargets(
                 dueNotices,
-                leadingLines = renewed.size + renewFailed.size,
+                leadingLines = renewed.size + renewFailed.size + renewUnknown.size,
                 maxLines = GuardNotifier.MAX_LINES,
                 attempted = sent + renewKeys
             )
         if (
-            (anyNewDue || renewed.isNotEmpty() || renewFailed.isNotEmpty()) &&
+            (anyNewDue ||
+                renewed.isNotEmpty() ||
+                renewFailed.isNotEmpty() ||
+                renewUnknown.isNotEmpty()) &&
                 notifier.notifyLoans(
                     dueNotices,
                     renewed,
                     renewFailed,
                     showOwner,
                     today,
+                    renewUnknown = renewUnknown,
                     actionTargets = actionTargets
                 )
         ) {

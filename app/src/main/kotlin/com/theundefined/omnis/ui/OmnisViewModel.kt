@@ -31,6 +31,8 @@ import com.theundefined.omnis.data.model.searchKey
 import com.theundefined.omnis.data.model.seriesSearchTerm
 import com.theundefined.omnis.data.model.seriesVolume
 import com.theundefined.omnis.data.remote.PlaceGeocoder
+import com.theundefined.omnis.data.repository.HoldOutcomeUnknownException
+import com.theundefined.omnis.data.repository.LoansSync
 import com.theundefined.omnis.data.repository.OmnisRepository
 import com.theundefined.omnis.data.repository.RenewUnconfirmedException
 import com.theundefined.omnis.guard.AddOutcome
@@ -441,6 +443,7 @@ class OmnisViewModel(application: Application, private val repository: OmnisRepo
     AndroidViewModel(application) {
 
     private val viewPrefs = ViewPrefs(application)
+    private val loansSync = LoansSync(repository)
 
     private val _uiState =
         MutableStateFlow(
@@ -753,7 +756,7 @@ class OmnisViewModel(application: Application, private val repository: OmnisRepo
             val cachedLoans = repository.getCachedLoans(account.id)
             cachedLoans.forEach { allLoansList.add(account to it) }
         }
-        updateGroupedLoans(allLoansList, false)
+        updateGroupedLoans(allLoansList, isLoading = loansSync.isRenewing)
     }
 
     fun refreshAllLoans(isManual: Boolean = true) {
@@ -763,7 +766,6 @@ class OmnisViewModel(application: Application, private val repository: OmnisRepo
             }
 
             val currentAccounts = _uiState.value.accounts.filter { it.isEnabled }
-            val allLoansList = mutableListOf<Pair<Account, Loan>>()
             var hasError = false
             var errorMessage: String? = null
             var cacheChanged = false
@@ -780,32 +782,19 @@ class OmnisViewModel(application: Application, private val repository: OmnisRepo
                     repository.fetchAccountProfile(account)
                 }
 
-                repository
-                    .getLoansForAccount(account)
-                    .onSuccess { fetched ->
-                        val loans =
-                            repository.withCatalogDetails(
-                                account,
-                                fetched,
-                                repository.getCachedLoans(account.id)
-                            ) { done, total ->
-                                _uiState.update {
-                                    it.copy(
-                                        refreshProgress =
-                                            progress.copy(catalogDone = done, catalogTotal = total)
-                                    )
-                                }
-                            }
-                        repository.saveCachedLoans(account.id, loans)
-                        loans.forEach { allLoansList.add(account to it) }
-                        cacheChanged = true
+                loansSync
+                    .refresh(account) { done, total ->
+                        _uiState.update {
+                            it.copy(
+                                refreshProgress =
+                                    progress.copy(catalogDone = done, catalogTotal = total)
+                            )
+                        }
                     }
+                    .onSuccess { saved -> if (saved) cacheChanged = true }
                     .onFailure {
                         hasError = true
                         errorMessage = it.message
-                        // Use cached loans if network fails
-                        val cachedLoans = repository.getCachedLoans(account.id)
-                        cachedLoans.forEach { loan -> allLoansList.add(account to loan) }
                     }
             }
 
@@ -815,7 +804,9 @@ class OmnisViewModel(application: Application, private val repository: OmnisRepo
             // Widżet czyta ten sam cache — odśwież go raz po całej pętli kont.
             if (cacheChanged) requestLoansWidgetUpdate(getApplication())
 
-            updateGroupedLoans(allLoansList, false)
+            // Z cache'u, nie z pobranych list: konto bez odpowiedzi zostaje z ostatnimi danymi, a
+            // przedłużenie zapisane w trakcie odświeżania nie znika z ekranu.
+            loadCachedLoans()
 
             if (hasError && isManual) {
                 _uiState.update {
@@ -1073,7 +1064,7 @@ class OmnisViewModel(application: Application, private val repository: OmnisRepo
         if (uiState.value.accounts.none { it.id == loan.accountId }) return
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, error = null) }
-            val error = renewAndReload(listOf(loan)).single().second.exceptionOrNull()
+            val error = renewAndReload(listOf(loan)).firstOrNull()?.second?.exceptionOrNull()
             if (error != null) _uiState.update { it.copy(error = error.message) }
         }
     }
@@ -1088,26 +1079,19 @@ class OmnisViewModel(application: Application, private val repository: OmnisRepo
 
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true) }
-            _events.emit(summarizeRenewResults(renewAndReload(renewable)))
+            val results = renewAndReload(renewable)
+            if (results.isNotEmpty()) _events.emit(summarizeRenewResults(results))
         }
     }
 
     /**
-     * Konta po kolei, jedno logowanie na konto ([OmnisRepository.renewLoans]). Listę bierzemy potem
-     * z cache'u, który repozytorium właśnie odświeżyło — bez kolejnego logowania.
+     * Konta po kolei, jedno logowanie na konto ([LoansSync.renew]). Listę bierzemy potem z cache'u,
+     * który repozytorium właśnie odświeżyło — bez kolejnego logowania. Pusty wynik = te pozycje już
+     * się przedłużają (drugie dotknięcie); wskaźnik kręci się do końca pierwszego.
      */
     private suspend fun renewAndReload(loans: List<Loan>): List<Pair<Loan, Result<Unit>>> {
-        val results =
-            loans
-                .groupBy { it.accountId }
-                .flatMap { (accountId, group) ->
-                    val account = uiState.value.accounts.find { it.id == accountId }
-                    if (account != null) repository.renewLoans(account, group)
-                    else
-                        group.map {
-                            it to Result.failure(Exception("Nieznane konto dla wypożyczenia"))
-                        }
-                }
+        val results = loansSync.renew(loans) { id -> uiState.value.accounts.find { it.id == id } }
+        if (results.isEmpty()) return results
         loadCachedLoans()
         requestLoansWidgetUpdate(getApplication())
         return results
@@ -1597,6 +1581,8 @@ class OmnisViewModel(application: Application, private val repository: OmnisRepo
             val refreshed = result.getOrNull()
             val error =
                 when {
+                    result.exceptionOrNull() is HoldOutcomeUnknownException ->
+                        getApplication<Application>().getString(R.string.hold_cancel_unconfirmed)
                     result.isFailure -> result.exceptionOrNull()?.message ?: ""
                     refreshed != null && refreshed.any { it.id == hold.id } ->
                         getApplication<Application>().getString(R.string.hold_cancel_unconfirmed)

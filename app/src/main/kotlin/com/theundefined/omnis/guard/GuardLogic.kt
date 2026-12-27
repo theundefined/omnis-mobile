@@ -324,17 +324,31 @@ data class ActionOutcome(
 
 /**
  * Ocena po przedłużeniach: sukces tylko, gdy po ponownym pobraniu ([after], null = nie pobrano)
- * termin się przesunął ([renewalSucceeded]) — status HTTP renew_loans nic nie dowodzi.
+ * termin się przesunął ([renewalSucceeded]) — status HTTP renew_loans nic nie dowodzi. Stary termin
+ * to odmowa, chyba że na żądanie nie było odpowiedzi ([unanswered]: zerwane połączenie, 5xx) —
+ * wtedy biblioteka mogła go w ogóle nie rozpatrzyć.
  */
-fun actionOutcome(plan: ActionPlan, after: List<Loan>?): ActionOutcome {
+fun actionOutcome(
+    plan: ActionPlan,
+    after: List<Loan>?,
+    unanswered: Set<String> = emptySet()
+): ActionOutcome {
     if (after == null) return ActionOutcome(emptyList(), plan.blocked, plan.toRenew)
     val renewed = mutableListOf<Pair<Loan, LocalDate>>()
     val failed = plan.blocked.toMutableList()
+    val unknown = mutableListOf<Loan>()
     plan.toRenew.forEach { before ->
         val renewedLoan = renewalSucceeded(before, after)
         val newDue = renewedLoan?.let { parseFlexibleDate(it.dueDate) }
         if (renewedLoan != null && newDue != null) renewed += renewedLoan to newDue
-        else failed += before
+        else if (before.id in unanswered) unknown += before else failed += before
     }
-    return ActionOutcome(renewed, failed, emptyList())
+    return ActionOutcome(renewed, failed, unknown)
 }
+
+/**
+ * Klucze prób do zapamiętania: tylko tam, gdzie znamy wynik. Niepotwierdzone przedłużenie nie
+ * zużywa próby — spróbuje znowu następny przebieg dzienny, nie szybciej.
+ */
+fun attemptKeys(attempted: List<Loan>, outcome: ActionOutcome): Set<String> =
+    attempted.filter { it !in outcome.unknown }.map { GuardKeys.renew(it) }.toSet()
