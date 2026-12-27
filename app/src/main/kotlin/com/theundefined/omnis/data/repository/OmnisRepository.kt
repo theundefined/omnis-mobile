@@ -393,6 +393,9 @@ class OmnisRepository(private val accountManager: AccountManager) {
                     else "Błąd pobierania danych: ${loansResponse.code()}"
                 return Result.failure(Exception(errorMsg))
             }
+            loansResponse.body()?.failureMessage()?.let {
+                return Result.failure(Exception(it))
+            }
             val loansList = loansResponse.body()?.data?.loans
             allItems.addAll(loansList?.loan ?: emptyList())
 
@@ -519,6 +522,9 @@ class OmnisRepository(private val accountManager: AccountManager) {
                     if (loansResponse.code() == 401) "Sesja wygasła lub błędne hasło."
                     else "Błąd pobierania danych: ${loansResponse.code()}"
                 return Result.failure(Exception(errorMsg))
+            }
+            loansResponse.body()?.failureMessage()?.let {
+                return Result.failure(Exception(it))
             }
             val loansList = loansResponse.body()?.data?.loans
             val loans = (loansList?.loan ?: emptyList()).map { toLoan(it, account) }
@@ -794,6 +800,9 @@ class OmnisRepository(private val accountManager: AccountManager) {
                 else "Błąd pobierania rezerwacji: ${response.code()}"
             return Result.failure(Exception(errorMsg))
         }
+        response.body()?.failureMessage()?.let {
+            return Result.failure(Exception(it))
+        }
         val items = response.body()?.holdItems(createPrimoGson()) ?: emptyList()
         return Result.success(items.mapNotNull { it.toHold(account) })
     }
@@ -830,11 +839,7 @@ class OmnisRepository(private val accountManager: AccountManager) {
             }
             val refreshed =
                 try {
-                    api.getRequests("Bearer $token")
-                        .takeIf { it.isSuccessful }
-                        ?.body()
-                        ?.holdItems(createPrimoGson())
-                        ?.mapNotNull { it.toHold(account) }
+                    fetchHolds(api, token, account).getOrNull()
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
                     null

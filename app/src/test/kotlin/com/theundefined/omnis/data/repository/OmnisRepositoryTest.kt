@@ -1,0 +1,146 @@
+package com.theundefined.omnis.data.repository
+
+import com.theundefined.omnis.data.local.AccountManager
+import com.theundefined.omnis.data.local.FakeSharedPreferences
+import com.theundefined.omnis.data.model.Account
+import com.theundefined.omnis.data.model.HoldRequestOptions
+import com.theundefined.omnis.data.model.HoldableItem
+import com.theundefined.omnis.data.model.PickupLocation
+import com.theundefined.omnis.data.model.Tenant
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.logging.Handler
+import java.util.logging.LogRecord
+import java.util.logging.Logger
+import kotlinx.coroutines.runBlocking
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import okhttp3.mockwebserver.SocketPolicy
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+/** Repozytorium na lokalnym MockWebServer — wszystkie dane są zmyślone. */
+class OmnisRepositoryTest {
+
+    private val server = MockWebServer()
+    private val accountManager = AccountManager(FakeSharedPreferences())
+    private val repository = OmnisRepository(accountManager)
+
+    /** Odpowiedzi per końcówka ścieżki; każde żądanie zdejmuje kolejną, ostatnia zostaje. */
+    private val responses = mutableMapOf<String, ArrayDeque<MockResponse>>()
+    private val requests = CopyOnWriteArrayList<String>()
+
+    private lateinit var account: Account
+
+    @Before
+    fun setUp() {
+        server.dispatcher =
+            object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val name = request.requestUrl!!.pathSegments.last()
+                    requests += name
+                    val queue = responses[name] ?: return MockResponse().setResponseCode(404)
+                    return if (queue.size > 1) queue.removeFirst() else queue.first()
+                }
+            }
+        server.start()
+        answer("search", MockResponse())
+        answer("suprimaLogin", json("""{"jwtData":"\"$TOKEN\""}"""))
+        account =
+            Account(
+                id = "acc",
+                username = "czytelnik",
+                password = PASSWORD,
+                tenant =
+                    Tenant("Testowa", server.url("/").toString().trimEnd('/'), "TEST", "TEST:VIEW"),
+                timeoutSeconds = 1
+            )
+    }
+
+    @After fun tearDown() = server.shutdown()
+
+    private fun answer(name: String, vararg response: MockResponse) {
+        responses[name] = ArrayDeque(response.toList())
+    }
+
+    private fun json(body: String) =
+        MockResponse().setHeader("Content-Type", "application/json").setBody(body)
+
+    private fun loans(vararg dueById: Pair<String, String>) =
+        json(
+            dueById.joinToString(",", """{"status":"ok","data":{"loans":{"loan":[""", "]}}}") {
+                (id, due) ->
+                """{"loanid":"$id","mmsid":"99$id","title":"Tytuł $id","duedate":"$due",
+                "duehour":"23:59","loandate":"20260901","loanstatus":"Aktywne",
+                "ilsinstitutionname":"Testowa","mainlocationname":"Filia 1",
+                "itembarcode":"B$id","renew":"Y"}"""
+            }
+        )
+
+    private fun hold(id: String) =
+        json(
+            """{"status":"ok","data":{"holds":{"hold":[{"requestid":"$id","title":"Lalka",
+            "holdstatus":"W realizacji","available":"N","cancel":"Y"}]}}}"""
+        )
+
+    private fun count(name: String) = requests.count { it == name }
+
+    // --- HTTP 200 z kopertą "status": "failed" ---
+
+    @Test
+    fun `refused loans are an error instead of an empty list`() = runBlocking {
+        answer("loans", json(INVALID_PATRON))
+        val error = repository.getLoansForAccount(account).exceptionOrNull()
+        assertEquals("The patron ID is invalid", error?.message)
+    }
+
+    @Test
+    fun `refused second page does not truncate the list`() = runBlocking {
+        val first = loans("1" to "20261001").getBody()!!.readUtf8()
+        val withMore = first.replace("]}}}", """],"showmore":["Y"]}}}""")
+        answer("loans", json(withMore), json(INVALID_PATRON))
+        assertTrue(repository.getLoansForAccount(account).isFailure)
+    }
+
+    @Test
+    fun `refused holds are an error instead of an empty list`() = runBlocking {
+        answer("requests", json(INVALID_PATRON))
+        val error = repository.getHoldsForAccount(account).exceptionOrNull()
+        assertEquals("The patron ID is invalid", error?.message)
+    }
+
+    @Test
+    fun `guard does not take refused holds for no holds`() = runBlocking {
+        answer("loans", loans("1" to "20261001"))
+        answer("requests", json(INVALID_PATRON))
+        answer("counters", json(INVALID_PATRON))
+        val fetch = repository.guardCheck(account) { emptyList() }.getOrThrow()
+        assertNull(fetch.holds)
+        assertNull(fetch.finesAmount)
+    }
+
+    @Test
+    fun `refused re-read after cancelling does not clear the holds`() = runBlocking {
+        answer("cancel_requests", json("""{"status":"ok","reply-code":"0000"}"""))
+        answer("requests", json(INVALID_PATRON))
+        val result = repository.cancelHold(account, "R1")
+        assertTrue(result.isSuccess)
+        assertNull(result.getOrThrow())
+    }
+
+    private companion object {
+        const val PASSWORD = "zmyslone-haslo"
+        const val TOKEN = "naglowek.tresc.podpis"
+        const val HOLD_PATH = "/primaws/rest/priv/ILSServices/AlmaItemRequest?institution=TEST"
+
+        // Kształt odpowiedzi jak w omnis-mock SPEC REQ-G3.
+        const val INVALID_PATRON =
+            """{"status":"failed","reply-code":"0002","reply-text":"The patron ID is invalid","data":null}"""
+    }
+}
