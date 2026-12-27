@@ -50,7 +50,8 @@ jobs:
         arch: x86_64
         disable-animations: true
         emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
-        script: ./gradlew connectedDebugAndroidTest
+        # Po awarii procesu raport testów nie ma śladu stosu — jest tylko w buforze crash.
+        script: "./gradlew connectedDebugAndroidTest || { adb logcat -d -b crash; exit 1; }"
 
     - name: Upload test reports
       if: always()
