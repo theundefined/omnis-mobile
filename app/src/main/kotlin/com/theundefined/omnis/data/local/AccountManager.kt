@@ -1,6 +1,7 @@
 package com.theundefined.omnis.data.local
 
 import android.content.Context
+import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.theundefined.omnis.data.model.Account
@@ -11,18 +12,16 @@ import com.theundefined.omnis.guard.validated
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
-class AccountManager(context: Context) {
-    private val masterKey =
-        MasterKey.Builder(context).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build()
+/** Nazwa pliku jest też w regułach kopii zapasowej (res/xml) — zmieniać razem. */
+internal const val ACCOUNTS_PREFS_NAME = "omnis_accounts"
 
-    private val sharedPreferences =
-        EncryptedSharedPreferences.create(
-            context,
-            "omnis_accounts",
-            masterKey,
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-        )
+/**
+ * Zaszyfrowany zapis lokalny. Konstruktor z [SharedPreferences] jest dla testów jednostkowych (na
+ * JVM nie ma Keystore); aplikacja używa wyłącznie wariantu z [Context].
+ */
+class AccountManager internal constructor(private val sharedPreferences: SharedPreferences) {
+
+    constructor(context: Context) : this(encryptedPreferences(context))
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -247,13 +246,26 @@ class AccountManager(context: Context) {
             updated
         }
 
+    /**
+     * Ponowne dodanie tego samego loginu (np. po zmianie hasła — innej drogi nie ma) zastępuje
+     * stare konto, ale zachowuje ustawienia użytkownika: auto-przedłużanie i numer karty. Id jest
+     * nowe, więc strażnik nie uzna konta za wstrzymane; dane zapisane pod starym id usuwamy.
+     */
     fun addAccount(account: Account) {
-        val accounts = getAccounts().toMutableList()
-        accounts.removeAll {
-            it.username == account.username && it.tenant.institution == account.tenant.institution
-        }
-        accounts.add(account)
-        saveAccounts(accounts)
+        val (replaced, others) =
+            getAccounts().partition {
+                it.username == account.username &&
+                    it.tenant.institution == account.tenant.institution
+            }
+        val previous = replaced.firstOrNull()
+        saveAccounts(
+            others +
+                account.copy(
+                    autoRenew = previous?.autoRenew ?: account.autoRenew,
+                    cardNumber = previous?.cardNumber ?: account.cardNumber
+                )
+        )
+        replaced.filter { it.id != account.id }.forEach { removeCachedData(it.id) }
     }
 
     fun updateAccount(account: Account) {
@@ -269,8 +281,12 @@ class AccountManager(context: Context) {
         val accounts = getAccounts().toMutableList()
         accounts.removeIf { it.id == account.id }
         saveAccounts(accounts)
-        sharedPreferences.edit().remove("loans_${account.id}").apply()
-        clearCachedHistory(account.id)
+        removeCachedData(account.id)
+    }
+
+    private fun removeCachedData(accountId: String) {
+        sharedPreferences.edit().remove("loans_$accountId").apply()
+        clearCachedHistory(accountId)
     }
 
     /**
@@ -284,5 +300,14 @@ class AccountManager(context: Context) {
 
     private companion object {
         val WATCHLIST_LOCK = Any()
+
+        fun encryptedPreferences(context: Context): SharedPreferences =
+            EncryptedSharedPreferences.create(
+                context,
+                ACCOUNTS_PREFS_NAME,
+                MasterKey.Builder(context).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build(),
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+            )
     }
 }

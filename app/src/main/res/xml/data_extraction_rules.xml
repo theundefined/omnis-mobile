@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12+. Zapis z hasłami jest zaszyfrowany kluczem z Keystore, który nie opuszcza
+     urządzenia: na nowym telefonie byłby nieczytelny i wywracał aplikację przy starcie. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="omnis_accounts.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="omnis_accounts.xml" />
+    </device-transfer>
+</data-extraction-rules>

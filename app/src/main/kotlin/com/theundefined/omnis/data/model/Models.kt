@@ -87,7 +87,28 @@ data class Loan(
     @SerializedName("returnhour") @SerialName("returnhour") val returnHour: String? = null
 )
 
-data class LoanResponse(val data: LoanData)
+/**
+ * Koperta odpowiedzi `myaccount`: Primo potrafi odmówić z HTTP 200, `"status": "failed"` i pustym
+ * `data` — bez sprawdzenia wygląda to jak brak wypożyczeń czy rezerwacji.
+ */
+interface PrimoEnvelope {
+    val status: String?
+    val replyText: String?
+}
+
+/**
+ * Opis odmowy albo null. Liczy się tylko `status` — wartości `reply-code` przy udanych odczytach
+ * nie były sprawdzone na żywo.
+ */
+fun PrimoEnvelope.failureMessage(): String? =
+    if (status != "failed") null
+    else replyText?.takeIf { it.isNotBlank() } ?: "Biblioteka odrzuciła żądanie."
+
+data class LoanResponse(
+    val data: LoanData?,
+    override val status: String?,
+    @SerializedName("reply-text") override val replyText: String?
+) : PrimoEnvelope
 
 data class LoanData(val loans: LoansList)
 
@@ -139,7 +160,11 @@ fun renewStatusMessages(element: JsonElement?): List<String> {
 // test_get_requests_parses_hold). Pozostałe kategorie (photocopies, bookings, cdls, ills, acqs)
 // nigdy nie były widziane z danymi, więc ich nie modelujemy.
 
-data class RequestsResponse(val data: RequestsData?)
+data class RequestsResponse(
+    val data: RequestsData?,
+    override val status: String?,
+    @SerializedName("reply-text") override val replyText: String?
+) : PrimoEnvelope
 
 // `hold` jako surowy JsonElement: kontrolnie widziana była tablica, ale Primo potrafi zamienić
 // jednoelementową tablicę na goły obiekt (patrz pnxDeserializer) — rozpakowuje holdItems.
@@ -454,7 +479,7 @@ data class DueDate(val date: String, val overdue: Boolean)
 
 data class LoginResponse(val jwtData: String?)
 
-data class CountersResponse(val data: CountersData)
+data class CountersResponse(val data: CountersData?)
 
 data class CountersData(val listofactions: ListOfActions)
 

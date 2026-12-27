@@ -114,6 +114,8 @@
     <string name="hold_place_confirming">Rezerwacja złożona. Czekam, aż biblioteka ją pokaże…</string>
     <string name="hold_place_done">Zarezerwowano „%1$s”.</string>
     <string name="hold_place_done_pending">Rezerwacja złożona — pojawi się na liście rezerwacji za chwilę.</string>
+    <string name="hold_place_confirming_unknown">Biblioteka nie potwierdziła przyjęcia. Sprawdzam listę rezerwacji…</string>
+    <string name="hold_place_unknown">Nie wiadomo, czy rezerwacja została złożona. Sprawdź listę rezerwacji, zanim spróbujesz ponownie.</string>
     <string name="hold_place_no_items">W filii %1$s nie ma egzemplarza, który można zarezerwować.</string>
     <string name="hold_place_no_pickup">Biblioteka nie podała miejsca odbioru dla tego egzemplarza.</string>
     <string name="load_more">Załaduj więcej</string>

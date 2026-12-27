@@ -55,6 +55,7 @@ interface OmnisApi {
         @Query("type") type: String = "active"
     ): Response<LoanResponse>
 
+    @SendOnce
     @POST("/primaws/rest/priv/myaccount/renew_loans")
     suspend fun renewLoan(
         @Header("Authorization") token: String,
@@ -72,6 +73,7 @@ interface OmnisApi {
     // request_type to "holds" (liczba mnoga, jak klucz kategorii), nie "hold". Odpowiedź sukcesu
     // (zweryfikowana w omnis-py 2026-10-04) to koperta "status": "ok", "reply-code": "0000";
     // błąd bywa HTTP 200 z "status": "failed" — patrz primoFailureMessage.
+    @SendOnce
     @POST("/primaws/rest/priv/myaccount/cancel_requests")
     suspend fun cancelRequest(
         @Header("Authorization") token: String,
@@ -126,6 +128,7 @@ interface OmnisApi {
 
     // Złożenie rezerwacji — ten sam URL co formularz. Sukces to tylko koperta
     // {"status": "ok", "reply-text": "ok"}, bez ID rezerwacji (omnis-py, zweryfikowane na żywo).
+    @SendOnce
     @POST
     suspend fun placeHold(
         @Url requestPath: String,

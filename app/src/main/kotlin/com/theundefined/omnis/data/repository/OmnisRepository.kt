@@ -1,16 +1,25 @@
 package com.theundefined.omnis.data.repository
 
+import com.theundefined.omnis.BuildConfig
 import com.theundefined.omnis.data.local.AccountManager
 import com.theundefined.omnis.data.model.*
 import com.theundefined.omnis.data.remote.OmnisApi
+import com.theundefined.omnis.data.remote.SendOnceInterceptor
+import com.theundefined.omnis.guard.ActionPlan
 import com.theundefined.omnis.guard.BranchStatus
 import com.theundefined.omnis.guard.GuardSettings
 import com.theundefined.omnis.guard.GuardState
 import com.theundefined.omnis.guard.LibraryDelivery
 import com.theundefined.omnis.guard.LibraryRequest
+import com.theundefined.omnis.guard.RenewTarget
 import com.theundefined.omnis.guard.WatchedTitle
+import com.theundefined.omnis.guard.actionOutcome
 import com.theundefined.omnis.guard.libraryRequests
+import com.theundefined.omnis.guard.planActionRenewals
+import java.io.IOException
+import java.net.ConnectException
 import java.net.URI
+import java.net.UnknownHostException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -70,7 +79,13 @@ class OmnisRepository(private val accountManager: AccountManager) {
         baseUrl: String,
         timeoutSeconds: Long = DEFAULT_TIMEOUT_SECONDS
     ): OmnisApi {
-        val logging = HttpLoggingInterceptor().apply { level = HttpLoggingInterceptor.Level.BODY }
+        // Bez nagłówków i treści w żadnym wariancie: niosą hasło, token i dane czytelnika.
+        val logging =
+            HttpLoggingInterceptor().apply {
+                level =
+                    if (BuildConfig.DEBUG) HttpLoggingInterceptor.Level.BASIC
+                    else HttpLoggingInterceptor.Level.NONE
+            }
 
         val cookieJar =
             object : CookieJar {
@@ -85,6 +100,7 @@ class OmnisRepository(private val accountManager: AccountManager) {
 
         val okHttpClient =
             OkHttpClient.Builder()
+                .addInterceptor(SendOnceInterceptor)
                 .addInterceptor(logging)
                 .cookieJar(cookieJar)
                 .followRedirects(false)
@@ -393,6 +409,9 @@ class OmnisRepository(private val accountManager: AccountManager) {
                     else "Błąd pobierania danych: ${loansResponse.code()}"
                 return Result.failure(Exception(errorMsg))
             }
+            loansResponse.body()?.failureMessage()?.let {
+                return Result.failure(Exception(it))
+            }
             val loansList = loansResponse.body()?.data?.loans
             allItems.addAll(loansList?.loan ?: emptyList())
 
@@ -520,6 +539,9 @@ class OmnisRepository(private val accountManager: AccountManager) {
                     else "Błąd pobierania danych: ${loansResponse.code()}"
                 return Result.failure(Exception(errorMsg))
             }
+            loansResponse.body()?.failureMessage()?.let {
+                return Result.failure(Exception(it))
+            }
             val loansList = loansResponse.body()?.data?.loans
             val loans = (loansList?.loan ?: emptyList()).map { toLoan(it, account) }
             val hasMore = loansList?.showmore?.let { "Y" in it } ?: false
@@ -640,20 +662,45 @@ class OmnisRepository(private val accountManager: AccountManager) {
         }
     }
 
-    suspend fun renewLoan(account: Account, loanId: String): Result<Unit> {
-        return try {
-            val api =
-                createClient(
-                    account.tenant.baseUrl,
-                    account.timeoutSeconds ?: DEFAULT_TIMEOUT_SECONDS
-                )
-            val token =
-                loginForToken(api, account).getOrElse {
-                    return Result.failure(it)
+    /**
+     * Ręczne przedłużenie pozycji [loans] jednego konta — jak w strażniku: jedno logowanie, a o
+     * wyniku decyduje termin po ponownym pobraniu, nie odpowiedź renew_loans. Pozycja, której
+     * termin już się zmienił (np. przedłużył ją strażnik), nie jest przedłużana drugi raz. Świeże
+     * wypożyczenia trafiają do cache'u.
+     */
+    suspend fun renewLoans(account: Account, loans: List<Loan>): List<Pair<Loan, Result<Unit>>> {
+        val targets = loans.map { RenewTarget(account.id, it.id, it.dueDate) }
+        var plan = ActionPlan(emptyList(), emptyList(), emptyList(), emptyList())
+        val fetch =
+            guardCheck(account, withExtras = false) { current ->
+                    plan = planActionRenewals(targets, current)
+                    plan.toRenew
                 }
-            renewWithToken(api, token, loanId)
-        } catch (e: Exception) {
-            Result.failure(e)
+                .getOrElse { error ->
+                    return loans.map { it to Result.failure(error) }
+                }
+        saveCachedLoans(
+            account.id,
+            withCachedCatalogDetails(fetch.loans, getCachedLoans(account.id))
+        )
+        val outcome =
+            actionOutcome(plan, if (fetch.refetched) fetch.loans else null, fetch.renewUnanswered)
+        val failed = outcome.failed.map { it.id }.toSet()
+        val unknown = outcome.unknown.map { it.id }.toSet()
+        val gone = plan.gone.map { it.loanId }.toSet()
+        return loans.map { loan ->
+            val error =
+                when (loan.id) {
+                    in unknown -> RenewUnconfirmedException()
+                    in failed ->
+                        Exception(
+                            fetch.renewErrors[loan.id]
+                                ?: "Biblioteka nie przedłużyła: termin zwrotu się nie zmienił."
+                        )
+                    in gone -> Exception("Tej pozycji nie ma już na liście wypożyczeń.")
+                    else -> null
+                }
+            loan to (error?.let { Result.failure(it) } ?: Result.success(Unit))
         }
     }
 
@@ -664,6 +711,8 @@ class OmnisRepository(private val accountManager: AccountManager) {
      */
     private suspend fun renewWithToken(api: OmnisApi, token: String, loanId: String): Result<Unit> {
         val response = api.renewLoan("Bearer $token", body = mapOf("id" to loanId))
+        // Błąd serwera to nie odmowa — prośba mogła nie zostać rozpatrzona.
+        if (response.code() >= 500) return Result.failure(RenewUnconfirmedException())
         if (!response.isSuccessful) {
             return Result.failure(Exception("Przedłużenie nieudane: ${response.code()}"))
         }
@@ -684,7 +733,11 @@ class OmnisRepository(private val accountManager: AccountManager) {
          */
         val refetched: Boolean,
         val holds: List<Hold>?,
-        val finesAmount: Double?
+        val finesAmount: Double?,
+        /** Id pozycji -> powód podany przy próbie przedłużenia; o wyniku i tak decyduje termin. */
+        val renewErrors: Map<String, String> = emptyMap(),
+        /** Id pozycji, na których przedłużenie nie było odpowiedzi (zerwane połączenie, 5xx). */
+        val renewUnanswered: Set<String> = emptySet()
     )
 
     /**
@@ -714,24 +767,40 @@ class OmnisRepository(private val accountManager: AccountManager) {
                     return Result.failure(it)
                 }
             val toRenew = pickRenewals(loans)
+            val renewErrors = mutableMapOf<String, String>()
+            val renewUnanswered = mutableSetOf<String>()
             var refetched = true
             if (toRenew.isNotEmpty()) {
                 // Po kolei; wynik ocenia ponowne pobranie, nie odpowiedź renew_loans.
                 toRenew.forEach { loan ->
                     try {
-                        renewWithToken(api, token, loan.id)
+                        renewWithToken(api, token, loan.id).onFailure { e ->
+                            if (e is RenewUnconfirmedException) renewUnanswered += loan.id
+                            else e.message?.let { renewErrors[loan.id] = it }
+                        }
                     } catch (e: Exception) {
                         if (e is CancellationException) throw e
+                        renewUnanswered += loan.id
                     }
                 }
-                val after = fetchAllLoans(api, token, account).getOrNull()
+                // Także wyjątek (np. timeout) to tylko „nie wiadomo": błąd całego przebiegu kazałby
+                // strażnikowi zalogować się i wysłać przedłużenia jeszcze raz.
+                val after =
+                    try {
+                        fetchAllLoans(api, token, account).getOrNull()
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                        null
+                    }
                 refetched = after != null
                 if (after != null) loans = after
             }
             // Akcja „Przedłuż" z powiadomienia chce tylko wypożyczeń — bez zbędnych żądań o kary i
             // rezerwacje (withExtras = false).
             if (!withExtras) {
-                return Result.success(GuardFetch(loans, toRenew, refetched, null, null))
+                return Result.success(
+                    GuardFetch(loans, toRenew, refetched, null, null, renewErrors, renewUnanswered)
+                )
             }
             val fines =
                 try {
@@ -755,7 +824,9 @@ class OmnisRepository(private val accountManager: AccountManager) {
                     if (e is CancellationException) throw e
                     null
                 }
-            Result.success(GuardFetch(loans, toRenew, refetched, holds, fines))
+            Result.success(
+                GuardFetch(loans, toRenew, refetched, holds, fines, renewErrors, renewUnanswered)
+            )
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             Result.failure(e)
@@ -794,6 +865,9 @@ class OmnisRepository(private val accountManager: AccountManager) {
                 else "Błąd pobierania rezerwacji: ${response.code()}"
             return Result.failure(Exception(errorMsg))
         }
+        response.body()?.failureMessage()?.let {
+            return Result.failure(Exception(it))
+        }
         val items = response.body()?.holdItems(createPrimoGson()) ?: emptyList()
         return Result.success(items.mapNotNull { it.toHold(account) })
     }
@@ -802,7 +876,8 @@ class OmnisRepository(private val accountManager: AccountManager) {
      * Port `client.py::cancel_hold` (omnis-py), plus ponowny odczyt rezerwacji tym samym tokenem —
      * kształt odpowiedzi sukcesu cancel_requests nie był nigdy zweryfikowany, więc sam kod 2xx nie
      * dowodzi, że rezerwacja zniknęła. Sukces niesie świeżą listę rezerwacji konta albo null, gdy
-     * anulowanie przeszło, ale odczytu nie udało się zrobić.
+     * anulowanie przeszło, ale odczytu nie udało się zrobić. Bez odpowiedzi na anulowanie (timeout,
+     * 5xx) decyduje ta lista, a gdy i jej nie ma — [HoldOutcomeUnknownException].
      */
     suspend fun cancelHold(account: Account, requestId: String): Result<List<Hold>?> {
         return try {
@@ -816,30 +891,33 @@ class OmnisRepository(private val accountManager: AccountManager) {
                     return Result.failure(it)
                 }
             val response =
-                api.cancelRequest(
-                    "Bearer $token",
-                    body = mapOf("request_id" to requestId, "request_type" to "holds")
-                )
-            if (!response.isSuccessful) {
+                try {
+                    api.cancelRequest(
+                            "Bearer $token",
+                            body = mapOf("request_id" to requestId, "request_type" to "holds")
+                        )
+                        .takeIf { it.code() < 500 }
+                } catch (e: IOException) {
+                    null
+                }
+            if (response != null && !response.isSuccessful) {
                 return Result.failure(
                     Exception("Anulowanie rezerwacji nieudane: ${response.code()}")
                 )
             }
-            primoFailureMessage(response.body()?.string())?.let {
+            primoFailureMessage(response?.body()?.string())?.let {
                 return Result.failure(Exception(it))
             }
             val refreshed =
                 try {
-                    api.getRequests("Bearer $token")
-                        .takeIf { it.isSuccessful }
-                        ?.body()
-                        ?.holdItems(createPrimoGson())
-                        ?.mapNotNull { it.toHold(account) }
+                    fetchHolds(api, token, account).getOrNull()
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
                     null
                 }
-            Result.success(refreshed)
+            if (response == null && refreshed == null) {
+                Result.failure(HoldOutcomeUnknownException(null))
+            } else Result.success(refreshed)
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -951,7 +1029,8 @@ class OmnisRepository(private val accountManager: AccountManager) {
     /**
      * Złożenie rezerwacji — port `client.py::place_hold`; body jak w oficjalnym UI. Odpowiedź
      * sukcesu nie niesie ID, a nowa rezerwacja pojawia się w myaccount/requests z kilkusekundowym
-     * opóźnieniem — potwierdzenie to zadanie wołającego (getHolds w tej samej sesji).
+     * opóźnieniem — potwierdzenie to zadanie wołającego (getHolds w tej samej sesji). Timeout,
+     * zerwane połączenie i 5xx to [HoldOutcomeUnknownException]: rezerwacja mogła zostać przyjęta.
      */
     suspend fun placeHold(
         session: HoldSession,
@@ -976,6 +1055,10 @@ class OmnisRepository(private val accountManager: AccountManager) {
                     "Bearer ${session.token}",
                     body
                 )
+            // Błąd serwera nie dowodzi odmowy — zamówienie mogło już zostać zapisane.
+            if (response.code() >= 500) {
+                return Result.failure(HoldOutcomeUnknownException("HTTP ${response.code()}"))
+            }
             if (!response.isSuccessful) {
                 val errorMsg =
                     if (response.code() == 401) "Sesja wygasła — spróbuj ponownie."
@@ -986,8 +1069,14 @@ class OmnisRepository(private val accountManager: AccountManager) {
                 return Result.failure(Exception(it))
             }
             Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ConnectException) {
+            Result.failure(e) // nic nie wysłano
+        } catch (e: UnknownHostException) {
+            Result.failure(e) // nic nie wysłano
         } catch (e: Exception) {
-            Result.failure(e)
+            Result.failure(HoldOutcomeUnknownException(e.message))
         }
     }
 
@@ -1463,6 +1552,13 @@ class OmnisRepository(private val accountManager: AccountManager) {
 
 /** Serwer odrzucił dane logowania (HTTP 401) — w odróżnieniu od błędu sieci czy serwera. */
 class LoginRejectedException(message: String) : Exception(message)
+
+/** Przedłużenie bez odpowiedzi albo bez ponownego odczytu listy — wynik nieznany. */
+class RenewUnconfirmedException :
+    Exception("Nie udało się potwierdzić przedłużenia. Odśwież listę, zanim spróbujesz ponownie.")
+
+/** Nie wiadomo, czy biblioteka przyjęła rezerwację (ponowienie złożyłoby drugą) lub anulowanie. */
+class HoldOutcomeUnknownException(message: String?) : Exception(message)
 
 /**
  * Kwota z `myaccount/counters` ("0.00"; inny format niż "0,20 PLN" z `myaccount/fines`). Przecinek

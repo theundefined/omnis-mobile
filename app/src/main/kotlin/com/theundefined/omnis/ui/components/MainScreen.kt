@@ -109,17 +109,31 @@ fun MainScreen(
     LaunchedEffect(Unit) {
         viewModel.events.collectLatest { event ->
             if (event is OmnisViewModel.UiEvent.BulkRenewFinished) {
+                val total = event.succeeded + event.failedTitles.size + event.unconfirmedTitles.size
                 val message =
-                    if (event.failedTitles.isEmpty()) {
-                        context.getString(R.string.bulk_renew_success, event.succeeded)
-                    } else {
-                        context.getString(
-                            R.string.bulk_renew_partial,
-                            event.succeeded,
-                            event.succeeded + event.failedTitles.size,
-                            event.failedTitles.joinToString(", ")
+                    listOfNotNull(
+                            when {
+                                event.succeeded == total ->
+                                    context.getString(R.string.bulk_renew_success, total)
+                                event.failedTitles.isNotEmpty() ->
+                                    context.getString(
+                                        R.string.bulk_renew_partial,
+                                        event.succeeded,
+                                        total,
+                                        event.failedTitles.joinToString(", ")
+                                    )
+                                else -> null
+                            },
+                            event.unconfirmedTitles
+                                .takeIf { it.isNotEmpty() }
+                                ?.let {
+                                    context.getString(
+                                        R.string.guard_line_renew_unknown,
+                                        it.joinToString(", ")
+                                    )
+                                }
                         )
-                    }
+                        .joinToString("\n")
                 snackbarHostState.showSnackbar(message)
             }
         }
