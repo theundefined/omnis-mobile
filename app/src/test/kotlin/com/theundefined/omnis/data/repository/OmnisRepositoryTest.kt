@@ -211,6 +211,33 @@ class OmnisRepositoryTest {
         assertEquals(emptyList<String>(), logged.filter { PASSWORD in it || TOKEN in it })
     }
 
+    // --- Niepewny wynik rezerwacji ---
+
+    private suspend fun placeHoldError(response: MockResponse): Throwable? {
+        answer("AlmaItemRequest", response)
+        return placeHold().exceptionOrNull()
+    }
+
+    @Test
+    fun `timeout, lost connection and server error leave the hold outcome unknown`() = runBlocking {
+        val responses =
+            listOf(
+                MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE),
+                MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST),
+                MockResponse().setResponseCode(502)
+            )
+        responses.forEach { assertTrue(placeHoldError(it) is HoldOutcomeUnknownException) }
+    }
+
+    @Test
+    fun `refused hold is a plain failure`() = runBlocking {
+        val refusals = listOf(json(INVALID_PATRON), MockResponse().setResponseCode(400))
+        refusals.forEach {
+            val error = placeHoldError(it)
+            assertTrue(error != null && error !is HoldOutcomeUnknownException)
+        }
+    }
+
     private companion object {
         const val PASSWORD = "zmyslone-haslo"
         const val TOKEN = "naglowek.tresc.podpis"

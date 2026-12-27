@@ -7,6 +7,7 @@ import com.theundefined.omnis.data.model.Hold
 import com.theundefined.omnis.data.model.HoldRequestOptions
 import com.theundefined.omnis.data.model.PickupLocation
 import com.theundefined.omnis.data.model.searchKey
+import com.theundefined.omnis.data.repository.HoldOutcomeUnknownException
 import java.text.Collator
 import java.util.Locale
 
@@ -38,6 +39,8 @@ data class HoldPlacementState(
     val existingHold: Hold? = null,
     val confirming: Boolean = false,
     val placedHold: Hold? = null,
+    /** Brak odpowiedzi na złożenie: rezerwacja mogła powstać, więc nie zachęcamy do powtórki. */
+    val outcomeUnknown: Boolean = false,
     val error: String? = null
 ) {
     val account: Account?
@@ -45,6 +48,29 @@ data class HoldPlacementState(
 
     val branch: BranchAvailability?
         get() = branchIndex?.let { branches.getOrNull(it) }
+}
+
+/**
+ * Okno po próbie złożenia. Tylko pewna odmowa wraca do wyboru; przy nieznanym wyniku przechodzimy,
+ * jak po sukcesie, do sprawdzania listy rezerwacji ([HoldPlacementState.outcomeUnknown]).
+ */
+fun HoldPlacementState.afterPlacing(result: Result<Unit>): HoldPlacementState {
+    val error = result.exceptionOrNull()
+    return if (error == null || error is HoldOutcomeUnknownException)
+        copy(
+            phase = HoldPlacementPhase.DONE,
+            confirming = true,
+            outcomeUnknown = error != null,
+            error = null
+        )
+    else
+        copy(
+            phase = HoldPlacementPhase.SELECT,
+            options = null,
+            pickup = null,
+            existingHold = null,
+            error = error.message ?: ""
+        )
 }
 
 /** Włączone konta w bibliotece sekcji wyników — tylko nimi można zarezerwować. */

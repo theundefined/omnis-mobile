@@ -12,7 +12,9 @@ import com.theundefined.omnis.guard.LibraryDelivery
 import com.theundefined.omnis.guard.LibraryRequest
 import com.theundefined.omnis.guard.WatchedTitle
 import com.theundefined.omnis.guard.libraryRequests
+import java.net.ConnectException
 import java.net.URI
+import java.net.UnknownHostException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -973,7 +975,8 @@ class OmnisRepository(private val accountManager: AccountManager) {
     /**
      * Złożenie rezerwacji — port `client.py::place_hold`; body jak w oficjalnym UI. Odpowiedź
      * sukcesu nie niesie ID, a nowa rezerwacja pojawia się w myaccount/requests z kilkusekundowym
-     * opóźnieniem — potwierdzenie to zadanie wołającego (getHolds w tej samej sesji).
+     * opóźnieniem — potwierdzenie to zadanie wołającego (getHolds w tej samej sesji). Timeout,
+     * zerwane połączenie i 5xx to [HoldOutcomeUnknownException]: rezerwacja mogła zostać przyjęta.
      */
     suspend fun placeHold(
         session: HoldSession,
@@ -998,6 +1001,10 @@ class OmnisRepository(private val accountManager: AccountManager) {
                     "Bearer ${session.token}",
                     body
                 )
+            // Błąd serwera nie dowodzi odmowy — zamówienie mogło już zostać zapisane.
+            if (response.code() >= 500) {
+                return Result.failure(HoldOutcomeUnknownException("HTTP ${response.code()}"))
+            }
             if (!response.isSuccessful) {
                 val errorMsg =
                     if (response.code() == 401) "Sesja wygasła — spróbuj ponownie."
@@ -1008,8 +1015,14 @@ class OmnisRepository(private val accountManager: AccountManager) {
                 return Result.failure(Exception(it))
             }
             Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ConnectException) {
+            Result.failure(e) // nic nie wysłano
+        } catch (e: UnknownHostException) {
+            Result.failure(e) // nic nie wysłano
         } catch (e: Exception) {
-            Result.failure(e)
+            Result.failure(HoldOutcomeUnknownException(e.message))
         }
     }
 
@@ -1485,6 +1498,9 @@ class OmnisRepository(private val accountManager: AccountManager) {
 
 /** Serwer odrzucił dane logowania (HTTP 401) — w odróżnieniu od błędu sieci czy serwera. */
 class LoginRejectedException(message: String) : Exception(message)
+
+/** Nie wiadomo, czy biblioteka przyjęła rezerwację — ponowienie mogłoby złożyć drugą. */
+class HoldOutcomeUnknownException(message: String?) : Exception(message)
 
 /**
  * Kwota z `myaccount/counters` ("0.00"; inny format niż "0,20 PLN" z `myaccount/fines`). Przecinek

@@ -106,6 +106,8 @@
     <string name="hold_place_confirming">Hold placed. Waiting for the library to list it…</string>
     <string name="hold_place_done">Hold placed: “%1$s”.</string>
     <string name="hold_place_done_pending">Hold placed — it will show up in your holds shortly.</string>
+    <string name="hold_place_confirming_unknown">The library did not confirm the request. Checking your holds…</string>
+    <string name="hold_place_unknown">It is not known whether the hold was placed. Check your holds before trying again.</string>
     <string name="hold_place_no_items">No copy at %1$s can be put on hold.</string>
     <string name="hold_place_no_pickup">The library offered no pickup location for this copy.</string>
     <string name="load_more">Load more</string>

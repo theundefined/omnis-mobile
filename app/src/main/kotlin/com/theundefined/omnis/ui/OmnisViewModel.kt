@@ -1738,25 +1738,11 @@ class OmnisViewModel(application: Application, private val repository: OmnisRepo
         _holdPlacement.update { it?.copy(phase = HoldPlacementPhase.PLACING, error = null) }
         viewModelScope.launch {
             val placed = repository.placeHold(session, options, pickup)
-            if (placed.isFailure) {
-                holdSession = null
-                if (generation == holdPlacementGeneration) {
-                    _holdPlacement.update {
-                        it?.copy(
-                            phase = HoldPlacementPhase.SELECT,
-                            options = null,
-                            pickup = null,
-                            existingHold = null,
-                            error = placed.exceptionOrNull()?.message ?: ""
-                        )
-                    }
-                }
+            val after = state.afterPlacing(placed)
+            if (generation == holdPlacementGeneration) _holdPlacement.value = after
+            if (after.phase != HoldPlacementPhase.DONE) {
+                if (generation == holdPlacementGeneration) holdSession = null
                 return@launch
-            }
-            if (generation == holdPlacementGeneration) {
-                _holdPlacement.update {
-                    it?.copy(phase = HoldPlacementPhase.DONE, confirming = true)
-                }
             }
             var latest: List<Hold>? = null
             var newHold: Hold? = null

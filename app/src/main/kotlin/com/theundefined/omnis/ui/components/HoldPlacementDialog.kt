@@ -177,7 +177,11 @@ private fun ConfirmContent(state: HoldPlacementState, viewModel: OmnisViewModel)
 private fun DoneContent(state: HoldPlacementState) {
     val placed = state.placedHold
     when {
-        state.confirming -> Progress(R.string.hold_place_confirming)
+        state.confirming ->
+            Progress(
+                if (state.outcomeUnknown) R.string.hold_place_confirming_unknown
+                else R.string.hold_place_confirming
+            )
         placed != null -> {
             Text(stringResource(R.string.hold_place_done, displayTitle(placed.title)))
             Text(
@@ -191,6 +195,11 @@ private fun DoneContent(state: HoldPlacementState) {
                 )
             }
         }
+        state.outcomeUnknown ->
+            Text(
+                stringResource(R.string.hold_place_unknown),
+                color = MaterialTheme.colorScheme.error
+            )
         else -> Text(stringResource(R.string.hold_place_done_pending))
     }
 }

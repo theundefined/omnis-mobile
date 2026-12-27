@@ -7,8 +7,11 @@ import com.theundefined.omnis.data.model.Hold
 import com.theundefined.omnis.data.model.Holding
 import com.theundefined.omnis.data.model.MOCK_TENANT
 import com.theundefined.omnis.data.model.searchKey
+import com.theundefined.omnis.data.repository.HoldOutcomeUnknownException
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class HoldPlacementStateTest {
@@ -114,5 +117,35 @@ class HoldPlacementStateTest {
         assertEquals("NEW", findNewHold(before, listOf(hold("NEW", "OTHER")), ids)?.id)
         // Dwa nowe, żaden nie pasuje — nie zgadujemy.
         assertNull(findNewHold(before, listOf(hold("N1", "X"), hold("N2", "Y")), ids))
+    }
+
+    private fun placing(): HoldPlacementState {
+        val v = version(branch("Filia 02", "available"))
+        return HoldPlacementState(
+            "Lalka",
+            v,
+            listOf(account("a")),
+            holdBranches(v),
+            phase = HoldPlacementPhase.PLACING
+        )
+    }
+
+    @Test
+    fun `unknown outcome goes on to check the holds instead of offering a retry`() {
+        val after = placing().afterPlacing(Result.failure(HoldOutcomeUnknownException("timeout")))
+        assertEquals(HoldPlacementPhase.DONE, after.phase)
+        assertTrue(after.confirming)
+        assertTrue(after.outcomeUnknown)
+    }
+
+    @Test
+    fun `accepted hold is confirmed and a refused one returns to the selection`() {
+        val accepted = placing().afterPlacing(Result.success(Unit))
+        assertEquals(HoldPlacementPhase.DONE, accepted.phase)
+        assertFalse(accepted.outcomeUnknown)
+
+        val refused = placing().afterPlacing(Result.failure(Exception("Limit rezerwacji")))
+        assertEquals(HoldPlacementPhase.SELECT, refused.phase)
+        assertEquals("Limit rezerwacji", refused.error)
     }
 }
