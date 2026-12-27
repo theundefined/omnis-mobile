@@ -32,6 +32,7 @@ import com.theundefined.omnis.data.model.seriesSearchTerm
 import com.theundefined.omnis.data.model.seriesVolume
 import com.theundefined.omnis.data.remote.PlaceGeocoder
 import com.theundefined.omnis.data.repository.OmnisRepository
+import com.theundefined.omnis.data.repository.RenewUnconfirmedException
 import com.theundefined.omnis.guard.AddOutcome
 import com.theundefined.omnis.guard.GuardScheduler
 import com.theundefined.omnis.guard.GuardSettings
@@ -425,8 +426,15 @@ fun summarizeRenewResults(
     results: List<Pair<Loan, Result<Unit>>>
 ): OmnisViewModel.UiEvent.BulkRenewFinished {
     val succeeded = results.count { it.second.isSuccess }
-    val failedTitles = results.filter { it.second.isFailure }.map { it.first.title }
-    return OmnisViewModel.UiEvent.BulkRenewFinished(succeeded, failedTitles)
+    val (unconfirmed, failed) =
+        results
+            .filter { it.second.isFailure }
+            .partition { it.second.exceptionOrNull() is RenewUnconfirmedException }
+    return OmnisViewModel.UiEvent.BulkRenewFinished(
+        succeeded,
+        failed.map { it.first.title },
+        unconfirmed.map { it.first.title }
+    )
 }
 
 class OmnisViewModel(application: Application, private val repository: OmnisRepository) :
@@ -609,8 +617,12 @@ class OmnisViewModel(application: Application, private val repository: OmnisRepo
         /** `error == null` = rezerwacja anulowana. */
         data class HoldCancelFinished(val title: String, val error: String?) : UiEvent()
 
-        data class BulkRenewFinished(val succeeded: Int, val failedTitles: List<String>) :
-            UiEvent()
+        data class BulkRenewFinished(
+            val succeeded: Int,
+            val failedTitles: List<String>,
+            /** Wysłane, ale bez potwierdzenia — to nie to samo co odmowa. */
+            val unconfirmedTitles: List<String> = emptyList()
+        ) : UiEvent()
 
         object WatchlistFull : UiEvent()
 
@@ -1058,33 +1070,17 @@ class OmnisViewModel(application: Application, private val repository: OmnisRepo
     }
 
     fun renewLoan(loan: Loan) {
-        val account = uiState.value.accounts.find { it.id == loan.accountId }
-        if (account != null) {
-            renewLoan(account, loan.id)
-        }
-    }
-
-    fun renewLoan(account: Account, loanId: String) {
+        if (uiState.value.accounts.none { it.id == loan.accountId }) return
         viewModelScope.launch {
-            _uiState.update { it.copy(isLoading = true) }
-            renewLoanCore(account, loanId)
-                .onSuccess { refreshAllLoans() }
-                .onFailure { e ->
-                    _uiState.update { it.copy(isLoading = false, error = e.message) }
-                }
+            _uiState.update { it.copy(isLoading = true, error = null) }
+            val error = renewAndReload(listOf(loan)).single().second.exceptionOrNull()
+            if (error != null) _uiState.update { it.copy(error = error.message) }
         }
     }
-
-    private suspend fun renewLoanCore(account: Account, loanId: String): Result<Unit> =
-        repository.renewLoan(account, loanId)
 
     /**
      * Przedłuża naraz wszystkie odnawialne wypożyczenia z jednej grupy (nagłówek w `LoanList` —
-     * konto albo filia, w zależności od aktualnego `GroupingMode`). Sekwencyjnie, nie równolegle:
-     * każde wywołanie loguje się od nowa na koncie właściciela wypożyczenia (patrz `renewLoanCore`
-     * -> `OmnisRepository.renewLoan`), a grupy zwykle mają niewiele pozycji, więc nie ma potrzeby
-     * ryzykować równoległych logowań na tym samym koncie. Odświeżenie sieciowe robimy raz, po całej
-     * pętli, zamiast po każdej pozycji jak w pojedynczym `renewLoan`.
+     * konto albo filia, w zależności od aktualnego `GroupingMode`).
      */
     fun renewAllInGroup(loans: List<Loan>) {
         val renewable = loans.filter { it.renewable }
@@ -1092,18 +1088,29 @@ class OmnisViewModel(application: Application, private val repository: OmnisRepo
 
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true) }
-            val results =
-                renewable.map { loan ->
-                    val account = uiState.value.accounts.find { it.id == loan.accountId }
-                    val result =
-                        if (account != null) renewLoanCore(account, loan.id)
-                        else Result.failure(Exception("Nieznane konto dla wypożyczenia"))
-                    loan to result
-                }
-            refreshAllLoans(isManual = false)
-            _uiState.update { it.copy(isLoading = false) }
-            _events.emit(summarizeRenewResults(results))
+            _events.emit(summarizeRenewResults(renewAndReload(renewable)))
         }
+    }
+
+    /**
+     * Konta po kolei, jedno logowanie na konto ([OmnisRepository.renewLoans]). Listę bierzemy potem
+     * z cache'u, który repozytorium właśnie odświeżyło — bez kolejnego logowania.
+     */
+    private suspend fun renewAndReload(loans: List<Loan>): List<Pair<Loan, Result<Unit>>> {
+        val results =
+            loans
+                .groupBy { it.accountId }
+                .flatMap { (accountId, group) ->
+                    val account = uiState.value.accounts.find { it.id == accountId }
+                    if (account != null) repository.renewLoans(account, group)
+                    else
+                        group.map {
+                            it to Result.failure(Exception("Nieznane konto dla wypożyczenia"))
+                        }
+                }
+        loadCachedLoans()
+        requestLoansWidgetUpdate(getApplication())
+        return results
     }
 
     fun removeAccount(account: Account) {

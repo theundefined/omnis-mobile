@@ -5,13 +5,17 @@ import com.theundefined.omnis.data.local.AccountManager
 import com.theundefined.omnis.data.model.*
 import com.theundefined.omnis.data.remote.OmnisApi
 import com.theundefined.omnis.data.remote.SendOnceInterceptor
+import com.theundefined.omnis.guard.ActionPlan
 import com.theundefined.omnis.guard.BranchStatus
 import com.theundefined.omnis.guard.GuardSettings
 import com.theundefined.omnis.guard.GuardState
 import com.theundefined.omnis.guard.LibraryDelivery
 import com.theundefined.omnis.guard.LibraryRequest
+import com.theundefined.omnis.guard.RenewTarget
 import com.theundefined.omnis.guard.WatchedTitle
+import com.theundefined.omnis.guard.actionOutcome
 import com.theundefined.omnis.guard.libraryRequests
+import com.theundefined.omnis.guard.planActionRenewals
 import java.net.ConnectException
 import java.net.URI
 import java.net.UnknownHostException
@@ -657,20 +661,44 @@ class OmnisRepository(private val accountManager: AccountManager) {
         }
     }
 
-    suspend fun renewLoan(account: Account, loanId: String): Result<Unit> {
-        return try {
-            val api =
-                createClient(
-                    account.tenant.baseUrl,
-                    account.timeoutSeconds ?: DEFAULT_TIMEOUT_SECONDS
-                )
-            val token =
-                loginForToken(api, account).getOrElse {
-                    return Result.failure(it)
+    /**
+     * Ręczne przedłużenie pozycji [loans] jednego konta — jak w strażniku: jedno logowanie, a o
+     * wyniku decyduje termin po ponownym pobraniu, nie odpowiedź renew_loans. Pozycja, której
+     * termin już się zmienił (np. przedłużył ją strażnik), nie jest przedłużana drugi raz. Świeże
+     * wypożyczenia trafiają do cache'u.
+     */
+    suspend fun renewLoans(account: Account, loans: List<Loan>): List<Pair<Loan, Result<Unit>>> {
+        val targets = loans.map { RenewTarget(account.id, it.id, it.dueDate) }
+        var plan = ActionPlan(emptyList(), emptyList(), emptyList(), emptyList())
+        val fetch =
+            guardCheck(account, withExtras = false) { current ->
+                    plan = planActionRenewals(targets, current)
+                    plan.toRenew
                 }
-            renewWithToken(api, token, loanId)
-        } catch (e: Exception) {
-            Result.failure(e)
+                .getOrElse { error ->
+                    return loans.map { it to Result.failure(error) }
+                }
+        saveCachedLoans(
+            account.id,
+            withCachedCatalogDetails(fetch.loans, getCachedLoans(account.id))
+        )
+        val outcome = actionOutcome(plan, if (fetch.refetched) fetch.loans else null)
+        val failed = outcome.failed.map { it.id }.toSet()
+        val unknown = outcome.unknown.map { it.id }.toSet()
+        val gone = plan.gone.map { it.loanId }.toSet()
+        return loans.map { loan ->
+            val error =
+                when (loan.id) {
+                    in unknown -> RenewUnconfirmedException()
+                    in failed ->
+                        Exception(
+                            fetch.renewErrors[loan.id]
+                                ?: "Biblioteka nie przedłużyła: termin zwrotu się nie zmienił."
+                        )
+                    in gone -> Exception("Tej pozycji nie ma już na liście wypożyczeń.")
+                    else -> null
+                }
+            loan to (error?.let { Result.failure(it) } ?: Result.success(Unit))
         }
     }
 
@@ -701,7 +729,9 @@ class OmnisRepository(private val accountManager: AccountManager) {
          */
         val refetched: Boolean,
         val holds: List<Hold>?,
-        val finesAmount: Double?
+        val finesAmount: Double?,
+        /** Id pozycji -> powód podany przy próbie przedłużenia; o wyniku i tak decyduje termin. */
+        val renewErrors: Map<String, String> = emptyMap()
     )
 
     /**
@@ -731,12 +761,15 @@ class OmnisRepository(private val accountManager: AccountManager) {
                     return Result.failure(it)
                 }
             val toRenew = pickRenewals(loans)
+            val renewErrors = mutableMapOf<String, String>()
             var refetched = true
             if (toRenew.isNotEmpty()) {
                 // Po kolei; wynik ocenia ponowne pobranie, nie odpowiedź renew_loans.
                 toRenew.forEach { loan ->
                     try {
-                        renewWithToken(api, token, loan.id)
+                        renewWithToken(api, token, loan.id).onFailure { e ->
+                            e.message?.let { renewErrors[loan.id] = it }
+                        }
                     } catch (e: Exception) {
                         if (e is CancellationException) throw e
                     }
@@ -756,7 +789,9 @@ class OmnisRepository(private val accountManager: AccountManager) {
             // Akcja „Przedłuż" z powiadomienia chce tylko wypożyczeń — bez zbędnych żądań o kary i
             // rezerwacje (withExtras = false).
             if (!withExtras) {
-                return Result.success(GuardFetch(loans, toRenew, refetched, null, null))
+                return Result.success(
+                    GuardFetch(loans, toRenew, refetched, null, null, renewErrors)
+                )
             }
             val fines =
                 try {
@@ -780,7 +815,7 @@ class OmnisRepository(private val accountManager: AccountManager) {
                     if (e is CancellationException) throw e
                     null
                 }
-            Result.success(GuardFetch(loans, toRenew, refetched, holds, fines))
+            Result.success(GuardFetch(loans, toRenew, refetched, holds, fines, renewErrors))
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             Result.failure(e)
@@ -1498,6 +1533,10 @@ class OmnisRepository(private val accountManager: AccountManager) {
 
 /** Serwer odrzucił dane logowania (HTTP 401) — w odróżnieniu od błędu sieci czy serwera. */
 class LoginRejectedException(message: String) : Exception(message)
+
+/** Przedłużenie wysłane, ale nie udało się ponownie pobrać listy — wynik nieznany. */
+class RenewUnconfirmedException :
+    Exception("Nie udało się potwierdzić przedłużenia. Odśwież listę, zanim spróbujesz ponownie.")
 
 /** Nie wiadomo, czy biblioteka przyjęła rezerwację — ponowienie mogłoby złożyć drugą. */
 class HoldOutcomeUnknownException(message: String?) : Exception(message)

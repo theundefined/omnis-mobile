@@ -1,6 +1,7 @@
 package com.theundefined.omnis.ui
 
 import com.theundefined.omnis.data.model.Loan
+import com.theundefined.omnis.data.repository.RenewUnconfirmedException
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -52,6 +53,22 @@ class OmnisViewModelTest {
 
         assertEquals(1, summary.succeeded)
         assertEquals(listOf("Book Two", "Book Three"), summary.failedTitles)
+    }
+
+    @Test
+    fun `unconfirmed renewals are not reported as failed`() {
+        val summary =
+            summarizeRenewResults(
+                listOf(
+                    loan("1", "Book One") to Result.success(Unit),
+                    loan("2", "Book Two") to Result.failure(RenewUnconfirmedException()),
+                    loan("3", "Book Three") to Result.failure(Exception("refused"))
+                )
+            )
+
+        assertEquals(1, summary.succeeded)
+        assertEquals(listOf("Book Three"), summary.failedTitles)
+        assertEquals(listOf("Book Two"), summary.unconfirmedTitles)
     }
 
     @Test

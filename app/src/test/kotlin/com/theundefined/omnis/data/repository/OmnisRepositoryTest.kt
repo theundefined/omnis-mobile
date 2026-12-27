@@ -5,6 +5,7 @@ import com.theundefined.omnis.data.local.FakeSharedPreferences
 import com.theundefined.omnis.data.model.Account
 import com.theundefined.omnis.data.model.HoldRequestOptions
 import com.theundefined.omnis.data.model.HoldableItem
+import com.theundefined.omnis.data.model.Loan
 import com.theundefined.omnis.data.model.PickupLocation
 import com.theundefined.omnis.data.model.Tenant
 import java.util.concurrent.CopyOnWriteArrayList
@@ -237,6 +238,79 @@ class OmnisRepositoryTest {
             assertTrue(error != null && error !is HoldOutcomeUnknownException)
         }
     }
+
+    // --- Ręczne przedłużanie ---
+
+    @Test
+    fun `renewing several loans logs in once and trusts only the due date`() = runBlocking {
+        answer(
+            "loans",
+            loans("1" to "20261001", "2" to "20261001"),
+            loans("1" to "20261031", "2" to "20261001")
+        )
+        answer("renew_loans", json("""{"status":"ok"}"""))
+        val picked = current("1" to "20261001", "2" to "20261001")
+        val results = repository.renewLoans(account, picked)
+        assertEquals(listOf(true, false), results.map { it.second.isSuccess })
+        assertEquals(1, count("suprimaLogin"))
+        assertEquals(
+            listOf("20261031", "20261001"),
+            accountManager.getCachedLoans(account.id).map { it.dueDate }
+        )
+    }
+
+    @Test
+    fun `library's reason for refusing a renewal is passed on`() = runBlocking {
+        answer("loans", loans("1" to "20261001"))
+        answer("renew_loans", json("""{"status":"failed","reply-text":"Limit prolongat"}"""))
+        val results = repository.renewLoans(account, current("1" to "20261001"))
+        assertEquals("Limit prolongat", results.single().second.exceptionOrNull()?.message)
+    }
+
+    @Test
+    fun `renewal without a re-read is unconfirmed, not failed`() = runBlocking {
+        answer("loans", loans("1" to "20261001"), MockResponse().setResponseCode(502))
+        answer("renew_loans", json("""{"status":"ok"}"""))
+        val results = repository.renewLoans(account, current("1" to "20261001"))
+        assertTrue(results.single().second.exceptionOrNull() is RenewUnconfirmedException)
+    }
+
+    @Test
+    fun `loan already renewed elsewhere is not renewed again`() = runBlocking {
+        answer("loans", loans("1" to "20261031"))
+        val results = repository.renewLoans(account, current("1" to "20261001"))
+        assertTrue(results.single().second.isSuccess)
+        assertEquals(0, count("renew_loans"))
+    }
+
+    @Test
+    fun `rejected password is sent once for the whole group`() = runBlocking {
+        answer("suprimaLogin", MockResponse().setResponseCode(401))
+        val picked = current("1" to "20261001", "2" to "20261001")
+        val results = repository.renewLoans(account, picked)
+        assertTrue(results.all { it.second.exceptionOrNull() is LoginRejectedException })
+        assertEquals(1, count("suprimaLogin"))
+    }
+
+    private fun current(vararg dueById: Pair<String, String>) =
+        dueById.map { (id, due) ->
+            Loan(
+                id = id,
+                mmsid = "99$id",
+                title = "Tytuł $id",
+                author = null,
+                dueDate = due,
+                dueHour = "23:59",
+                loanDate = "20260901",
+                status = "Aktywne",
+                libraryName = "Testowa",
+                locationName = "Filia 1",
+                subLocationName = null,
+                barcode = "B$id",
+                renewable = true,
+                accountId = account.id
+            )
+        }
 
     private companion object {
         const val PASSWORD = "zmyslone-haslo"
